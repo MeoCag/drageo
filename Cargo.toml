@@ -4,5 +4,16 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+anyhow = "*"
+clap = { version = "*", features = ["derive"] }
 geo = "*"
-macaddr = "*"
+macaddr = { version = "*", features = ["serde_std"] }
+serde = { version = "*", features = ["derive"] }
+serde_json = "*"
+serde_with = "*"
+reqwest = { version = "*", default-features = false, features = ["query", "rustls"] }
+zbus = { version = "*", default-features = false, features = ["tokio", "proxy"] }
+
+[dev-dependencies]
+tokio = { version = "*", features = ["macros", "rt"] }
+wiremock = "*"
