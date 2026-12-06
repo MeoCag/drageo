@@ -4,16 +4,36 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "*"
-clap = { version = "*", features = ["derive"] }
-geo = "*"
-macaddr = { version = "*", features = ["serde_std"] }
-serde = { version = "*", features = ["derive"] }
-serde_json = "*"
-serde_with = "*"
-reqwest = { version = "*", default-features = false, features = ["query", "rustls"] }
-zbus = { version = "*", default-features = false, features = ["tokio", "proxy"] }
+hyper = { version = "1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+http-body-util = "0.1.5"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+futures-util = "0.3.34"
+geo = { version = "0.34.0", default-features = false }
+macaddr = { version = "1.0.1", features = ["serde_std"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["query", "rustls"] }
+rustix = { version = "1.1.6", features = ["time"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+serde_with = "3.25.0"
+tokio = { version = "1.54.1", features = ["macros", "net", "rt", "time"] }
+turso = { version = "0.8.4", default-features = false }
+zbus = { version = "6.6.0", default-features = false, features = ["tokio", "proxy"] }
 
 [dev-dependencies]
-tokio = { version = "*", features = ["macros", "rt"] }
-wiremock = "*"
+tempfile = "3.27.0"
+wiremock = "0.6.5"
+
+[lints.rust]
+unsafe_code = "forbid"
+deprecated = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
