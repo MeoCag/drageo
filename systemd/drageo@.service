@@ -1,0 +1,11 @@
+[Unit]
+Description=Drageo Wi-Fi location request
+
+[Service]
+Environment=DRAGEO_ENDPOINT=http://api.cellocation.com:84/wifi/
+EnvironmentFile=-%h/.config/drageo/environment
+ExecStart=%h/.local/bin/drageo serve
+StandardInput=socket
+StandardOutput=journal
+NoNewPrivileges=yes
+UMask=0077

@@ -1,0 +1,10 @@
+[Unit]
+Description=GeoClue Wi-Fi location socket
+
+[Socket]
+ListenStream=127.0.0.1:18080
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target
