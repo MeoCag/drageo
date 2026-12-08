@@ -2,7 +2,7 @@
 
 use crate::{
     cache::Cache,
-    locate::{LookupFailure, locate},
+    locate::{LookupFailure, refresh, resolve},
     model::WifiObservation,
 };
 use anyhow::{Context, Result, ensure};
@@ -16,7 +16,9 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use std::{os::fd::AsFd, path::Path, time::Duration};
+use std::{cell::RefCell, os::fd::AsFd, path::Path, time::Duration};
+
+const MAX_OBSERVATION_AGE_MS: u64 = 30_000;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,11 +33,15 @@ struct Hotspot {
     #[serde(default)]
     mac_address: String,
     signal_strength: Option<i32>,
+    age: Option<u64>,
 }
 
 impl Hotspot {
     /// Map Ichnaea dBm to a relative weight for the existing estimator.
     fn observation(self) -> Option<WifiObservation> {
+        if self.age.is_some_and(|age| age > MAX_OBSERVATION_AGE_MS) {
+            return None;
+        }
         let bssid = self.mac_address.replace('-', ":").parse().ok()?;
         let signal_percent = self
             .signal_strength
@@ -133,6 +139,7 @@ async fn handle(
     request: Request<Incoming>,
     path: &Path,
     endpoint: Option<&Url>,
+    refresh_due: &RefCell<Vec<WifiObservation>>,
 ) -> Result<HttpResponse> {
     match (request.method(), request.uri().path()) {
         (&Method::GET, "/") => {
@@ -165,17 +172,20 @@ async fn handle(
                 .into_iter()
                 .filter_map(Hotspot::observation)
                 .collect();
-            match locate(observations, path, endpoint).await {
-                Ok(fix) => json_response(
-                    StatusCode::OK,
-                    Payload::Position {
-                        location: Coordinates {
-                            lat: fix.latitude,
-                            lng: fix.longitude,
+            match resolve(observations, path, endpoint, true).await {
+                Ok((fix, due)) => {
+                    refresh_due.replace(due);
+                    json_response(
+                        StatusCode::OK,
+                        Payload::Position {
+                            location: Coordinates {
+                                lat: fix.latitude,
+                                lng: fix.longitude,
+                            },
+                            accuracy: fix.accuracy_m,
                         },
-                        accuracy: fix.accuracy_m,
-                    },
-                ),
+                    )
+                }
                 Err(e) => lookup_error(e),
             }
         }
@@ -187,7 +197,7 @@ async fn handle(
 }
 
 /// Serve the loopback TCP stream supplied on stdin by a systemd Accept=yes socket.
-/// Closing the connection releases the process and leaves the listening socket active.
+/// Finish any scheduled refresh after sending the response and closing the connection.
 ///
 /// This entry point owns the I/O runtime and returns an error when nested inside
 /// another Tokio runtime.
@@ -209,7 +219,8 @@ pub fn serve(path: &Path, endpoint: Option<&Url>) -> Result<()> {
     runtime.block_on(async {
         // from_std requires the active runtime to have I/O explicitly enabled.
         let io = TokioIo::new(tokio::net::TcpStream::from_std(stream)?);
-        let service = service_fn(|request| handle(request, path, endpoint));
+        let refresh_due = RefCell::new(Vec::new());
+        let service = service_fn(|request| handle(request, path, endpoint, &refresh_due));
         tokio::time::timeout(
             Duration::from_secs(20),
             http1::Builder::new()
@@ -217,6 +228,22 @@ pub fn serve(path: &Path, endpoint: Option<&Url>) -> Result<()> {
                 .serve_connection(io, service),
         )
         .await??;
+        let due = refresh_due.into_inner();
+        if let Some(endpoint) = endpoint
+            && !due.is_empty()
+        {
+            let result = tokio::time::timeout(Duration::from_secs(6), refresh(path, due, endpoint))
+                .await
+                .context("Wi-Fi cache refresh timed out")
+                .and_then(|result| result);
+            if let Err(cause) = result {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Wi-Fi cache refresh failed: {cause:#}"
+                );
+            }
+        }
         Ok(())
     })
 }

@@ -7,7 +7,7 @@ use serde_with::{DisplayFromStr, serde_as};
 
 /// A single sighting of a Wi-Fi access point.
 #[serde_as]
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 pub struct WifiObservation {
     /// MAC address identifying the observed access point.
     #[serde_as(as = "DisplayFromStr")]

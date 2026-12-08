@@ -2,7 +2,7 @@
 
 pub use crate::estimate::Fix;
 use crate::{
-    cache::Cache,
+    cache::{Cache, Hotspot, lock_upstream},
     collect::deduplicate,
     estimate::{Anchor, estimate},
     model::WifiObservation,
@@ -49,66 +49,174 @@ pub async fn locate(
     path: &Path,
     endpoint: Option<&Url>,
 ) -> Result<Fix> {
+    resolve(observations, path, endpoint, false)
+        .await
+        .map(|(fix, _)| fix)
+}
+
+pub(crate) async fn resolve(
+    observations: Vec<WifiObservation>,
+    path: &Path,
+    endpoint: Option<&Url>,
+    allow_grace: bool,
+) -> Result<(Fix, Vec<WifiObservation>)> {
     let observations = deduplicate(observations);
     ensure!(!observations.is_empty(), LookupFailure::NoFix);
-    let cache = Cache::open(path)
+    match inspect(path, &observations, allow_grace).await? {
+        Resolution::Cached(fix, refresh) => return Ok((fix, refresh)),
+        Resolution::Missing { unknown, .. } if unknown.is_empty() => {
+            anyhow::bail!(LookupFailure::NoFix)
+        }
+        Resolution::Missing { .. } => {}
+    }
+    let endpoint = endpoint.context("Insufficient cached coordinates; set DRAGEO_ENDPOINT or --endpoint to a Cellocation-compatible Wi-Fi endpoint").context(LookupFailure::UpstreamUnavailable)?;
+    let _upstream = lock_upstream(path, true)
+        .await
+        .context(LookupFailure::Cache)?;
+    // A concurrent process may have filled the cache while we waited.
+    match inspect(path, &observations, allow_grace).await? {
+        Resolution::Cached(fix, refresh) => Ok((fix, refresh)),
+        Resolution::Missing { anchors, unknown } => {
+            ensure!(!unknown.is_empty(), LookupFailure::NoFix);
+            let fix = query_upstream(path, Some(anchors), unknown, endpoint)
+                .await?
+                .context(LookupFailure::NoFix)?;
+            Ok((fix, Vec::new()))
+        }
+    }
+}
+
+enum Resolution {
+    Cached(Fix, Vec<WifiObservation>),
+    Missing {
+        anchors: Vec<Anchor>,
+        unknown: Vec<WifiObservation>,
+    },
+}
+
+async fn inspect(
+    path: &Path,
+    observations: &[WifiObservation],
+    allow_grace: bool,
+) -> Result<Resolution> {
+    let records = Cache::open(path)
         .await
         .with_context(|| format!("Opening cache {}", path.display()))
-        .context(LookupFailure::Cache)?;
-    let records = cache
-        .lookup(&observations)
+        .context(LookupFailure::Cache)?
+        .lookup(observations)
         .await
         .context(LookupFailure::Cache)?;
     let mut anchors = Vec::new();
+    let mut expired_anchors = Vec::new();
     let mut unknown = Vec::new();
-    for obs in observations {
-        match records.get(&obs.bssid) {
-            Some(Some(ap)) => anchors.push(Anchor {
+    for &observation in observations {
+        match records.get(&observation.bssid) {
+            Some(Hotspot::Known {
+                ap, expired: false, ..
+            }) => anchors.push(Anchor {
                 ap: *ap,
-                signal: obs.signal_percent,
+                observation,
             }),
-            Some(None) => {}
-            None if unknown.len() < MAX_REQUESTS => unknown.push(obs),
-            None => {}
+            Some(Hotspot::Unknown) => {}
+            record => {
+                if allow_grace && let Some(Hotspot::Known { ap, .. }) = record {
+                    expired_anchors.push(Anchor {
+                        ap: *ap,
+                        observation,
+                    });
+                }
+                if unknown.len() < MAX_REQUESTS {
+                    unknown.push(observation);
+                }
+            }
         }
     }
-    if let Some(fix) = estimate(&anchors) {
-        return Ok(fix);
+    let cached = |(fix, cluster): (Fix, Vec<&Anchor>)| {
+        let mut refresh = cluster
+            .into_iter()
+            .map(|anchor| anchor.observation)
+            .filter(|obs| allow_grace && records.get(&obs.bssid).is_some_and(Hotspot::refresh_due))
+            .collect::<Vec<_>>();
+        refresh.sort_unstable_by_key(|obs| (std::cmp::Reverse(obs.signal_percent), obs.bssid));
+        refresh.truncate(MAX_REQUESTS);
+        Resolution::Cached(fix, refresh)
+    };
+    if let Some(result) = estimate(&anchors) {
+        return Ok(cached(result));
     }
-    ensure!(!unknown.is_empty(), LookupFailure::NoFix);
-    let endpoint = endpoint.context("Insufficient cached coordinates; set DRAGEO_ENDPOINT or --endpoint to a Cellocation-compatible Wi-Fi endpoint").context(LookupFailure::UpstreamUnavailable)?;
-    if !matches!(endpoint.scheme(), "http" | "https") {
-        return Err(anyhow::anyhow!("Endpoint must use HTTP or HTTPS")
-            .context(LookupFailure::UpstreamUnavailable));
+    if !expired_anchors.is_empty() {
+        expired_anchors.extend_from_slice(&anchors);
+        if let Some(result) = estimate(&expired_anchors) {
+            return Ok(cached(result));
+        }
     }
-    query_missing(&cache, anchors, unknown, endpoint).await
+    Ok(Resolution::Missing { anchors, unknown })
 }
 
-/// Resolve unknown BSSIDs in signal order under a shared deadline. Recheck the
-/// estimate as each result arrives so slower requests cannot delay a usable fix.
-async fn query_missing(
-    cache: &Cache,
-    mut anchors: Vec<Anchor>,
-    unknown: Vec<WifiObservation>,
+pub(crate) async fn refresh(
+    path: &Path,
+    observations: Vec<WifiObservation>,
     endpoint: &Url,
-) -> Result<Fix> {
+) -> Result<()> {
+    let Some(_upstream) = lock_upstream(path, false)
+        .await
+        .context(LookupFailure::Cache)?
+    else {
+        return Ok(());
+    };
+    let records = Cache::open(path)
+        .await
+        .context(LookupFailure::Cache)?
+        .lookup(&observations)
+        .await
+        .context(LookupFailure::Cache)?;
+    let due = observations
+        .into_iter()
+        .filter(|obs| records.get(&obs.bssid).is_some_and(Hotspot::refresh_due))
+        .collect::<Vec<_>>();
+    if !due.is_empty() {
+        query_upstream(path, None, due, endpoint).await?;
+    }
+    Ok(())
+}
+
+/// Query BSSIDs in signal order under a shared deadline. For a foreground lookup,
+/// return as soon as there are enough coordinates for a fix.
+async fn query_upstream(
+    path: &Path,
+    mut anchors: Option<Vec<Anchor>>,
+    candidates: Vec<WifiObservation>,
+    endpoint: &Url,
+) -> Result<Option<Fix>> {
+    ensure!(
+        matches!(endpoint.scheme(), "http" | "https"),
+        anyhow::anyhow!("Endpoint must use HTTP or HTTPS")
+            .context(LookupFailure::UpstreamUnavailable)
+    );
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context(LookupFailure::UpstreamUnavailable)?;
     let mut pending = FuturesUnordered::new();
-    let mut unknown = unknown.into_iter();
+    let mut candidates = candidates.into_iter();
     let deadline = Instant::now() + LOOKUP_BUDGET;
     let mut quota_available = true;
     let mut last_error = None;
     let mut timed_out = false;
-    cache.prune().await.context(LookupFailure::Cache)?;
+    Cache::open(path)
+        .await
+        .context(LookupFailure::Cache)?
+        .prune()
+        .await
+        .context(LookupFailure::Cache)?;
     loop {
         while pending.len() < CONCURRENCY && quota_available && Instant::now() < deadline {
-            let Some(obs) = unknown.next() else {
+            let Some(obs) = candidates.next() else {
                 break;
             };
-            quota_available = cache
+            quota_available = Cache::open(path)
+                .await
+                .context(LookupFailure::Cache)?
                 .reserve_request()
                 .await
                 .context(LookupFailure::Cache)?;
@@ -125,17 +233,19 @@ async fn query_missing(
         };
         match outcome {
             Ok(ap) => {
-                cache
+                Cache::open(path)
+                    .await
+                    .context(LookupFailure::Cache)?
                     .store(obs.bssid, ap)
                     .await
                     .context(LookupFailure::Cache)?;
-                if let Some(ap) = ap {
+                if let (Some(ap), Some(anchors)) = (ap, &mut anchors) {
                     anchors.push(Anchor {
                         ap,
-                        signal: obs.signal_percent,
+                        observation: obs,
                     });
-                    if let Some(fix) = estimate(&anchors) {
-                        return Ok(fix);
+                    if let Some((fix, _)) = estimate(anchors) {
+                        return Ok(Some(fix));
                     }
                 }
             }
@@ -162,6 +272,6 @@ async fn query_missing(
         };
         return Err(e.context(failure));
     }
-    ensure!(unknown.len() == 0, LookupFailure::UpstreamTimeout);
-    anyhow::bail!(LookupFailure::NoFix)
+    ensure!(candidates.len() == 0, LookupFailure::UpstreamTimeout);
+    Ok(None)
 }
