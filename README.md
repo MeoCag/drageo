@@ -2,6 +2,15 @@
 
 Drageo estimates a Linux device's WGS84 position from nearby Wi-Fi access points. Use it directly from the command line or as a local location backend for desktop apps.
 
+## Install a release
+
+Download the Linux x86-64 archive from [GitHub Releases](https://github.com/MeoCag/drageo/releases). It includes both executables, `drageo` and `drageo-geoclue-host`, along with the systemd user units. For v0.2.0, extract and install them with:
+
+```sh
+tar -xzf drageo-v0.2.0-linux-x86_64.tar.gz
+install -Dm755 -t "$HOME/.local/bin" drageo drageo-geoclue-host
+```
+
 ## Build and use
 
 Build with a current stable Rust toolchain. NetworkManager provides Wi-Fi observations for the CLI.
@@ -48,6 +57,12 @@ url=http://127.0.0.1:18080/v1/geolocate
 Enable location access for your desktop session and grant app or site permission when prompted. To stop the listener, run `systemctl --user stop drageo.socket`.
 
 If migrating from the Go bridge, stop its service before starting Drageo on the same port. Run `drageo import-go-cache ~/.cache/cellocation-bridge/cache.json` to reuse existing hotspot records.
+
+### Brave
+
+The `drageo-geoclue-host` executable lets the Brave extension request the system location from GeoClue. If you built from source, install the host with `install -Dm755 target/release/drageo-geoclue-host "$HOME/.local/bin/drageo-geoclue-host"`.
+
+Install the Brave extension separately. Register the host with Brave using a Native Messaging manifest that points to the executable's absolute path and lists the extension's origin in `allowed_origins`.
 
 ## Repository layout
 
