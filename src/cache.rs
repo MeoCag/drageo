@@ -15,6 +15,60 @@ use turso::{Builder, Connection};
 const DAY: i64 = 86_400;
 const POSITIVE_TTL: i64 = 30 * DAY;
 const NEGATIVE_TTL: i64 = 7 * DAY;
+const REFRESH_AHEAD: i64 = 3 * DAY;
+const POSITIVE_GRACE: i64 = 7 * DAY;
+
+pub(crate) enum Hotspot {
+    Known {
+        ap: AccessPoint,
+        expired: bool,
+        refresh_due: bool,
+    },
+    Unknown,
+}
+
+impl Hotspot {
+    pub(crate) fn refresh_due(&self) -> bool {
+        matches!(
+            self,
+            Self::Known {
+                refresh_due: true,
+                ..
+            }
+        )
+    }
+}
+
+async fn lock_file(path: &Path, wait: bool) -> Result<Option<File>> {
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(Some(lock)),
+            Err(std::fs::TryLockError::WouldBlock) if !wait => return Ok(None),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "Cache is busy: {}",
+                    path.display()
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
+/// Coalesce upstream work across socket-activated processes without blocking database reads.
+pub(crate) async fn lock_upstream(path: &Path, wait: bool) -> Result<Option<File>> {
+    lock_file(&path.with_added_extension("upstream.lock"), wait).await
+}
 
 pub(crate) struct Cache {
     conn: Connection,
@@ -23,8 +77,7 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
-    /// Acquire exclusive ownership before opening the database. A concurrent CLI invocation
-    /// waits briefly so it can reuse results written by the current owner.
+    /// Acquire exclusive ownership before opening the database.
     pub async fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             DirBuilder::new()
@@ -32,28 +85,9 @@ impl Cache {
                 .mode(0o700)
                 .create(parent)?;
         }
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path.with_added_extension("lock"))?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
-        loop {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    ensure!(
-                        tokio::time::Instant::now() < deadline,
-                        "Cache is busy: {}",
-                        path.display()
-                    );
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-            }
-        }
+        let lock = lock_file(&path.with_added_extension("lock"), true)
+            .await?
+            .context("Could not acquire database lock")?;
 
         let db = Builder::new_local(path.to_str().context("Cache path must be valid UTF-8")?)
             .build()
@@ -128,12 +162,11 @@ impl Cache {
         Ok(imported)
     }
 
-    /// Return unexpired records. An entry containing `None` is a confirmed upstream miss.
-    /// An absent BSSID is eligible for another lookup.
+    /// Return live records and positive records still within their grace period.
     pub async fn lookup(
         &self,
         observations: &[WifiObservation],
-    ) -> Result<HashMap<MacAddr6, Option<AccessPoint>>> {
+    ) -> Result<HashMap<MacAddr6, Hotspot>> {
         let mut records = HashMap::new();
         // Chunking also keeps each statement below the database's parameter limit.
         for chunk in observations.chunks(128) {
@@ -142,7 +175,9 @@ impl Cache {
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
-                "SELECT mac, lat, lon, radius FROM hotspots WHERE expires > unixepoch() AND mac IN ({placeholders})"
+                "SELECT mac, lat, lon, radius, expires - unixepoch() FROM hotspots
+                WHERE (expires > unixepoch() OR (lat IS NOT NULL AND expires > unixepoch() - {POSITIVE_GRACE}))
+                AND mac IN ({placeholders})"
             );
             let mut rows = self.conn.query(sql, keys).await?;
             while let Some(row) = rows.next().await? {
@@ -155,12 +190,17 @@ impl Cache {
                     (Some(lat), Some(lon), Some(radius_m))
                         if radius_m.is_finite() && radius_m > 0.0 =>
                     {
-                        Some(AccessPoint {
-                            point: checked_point(lat, lon).map_err(anyhow::Error::msg)?,
-                            radius_m,
-                        })
+                        let remaining: i64 = row.get(4)?;
+                        Hotspot::Known {
+                            ap: AccessPoint {
+                                point: checked_point(lat, lon).map_err(anyhow::Error::msg)?,
+                                radius_m,
+                            },
+                            expired: remaining <= 0,
+                            refresh_due: remaining <= REFRESH_AHEAD,
+                        }
                     }
-                    (None, None, None) => None,
+                    (None, None, None) => Hotspot::Unknown,
                     _ => anyhow::bail!("Invalid cached hotspot"),
                 };
                 records.insert(mac, point);
@@ -199,7 +239,10 @@ impl Cache {
             .execute("DELETE FROM requests WHERE sent <= unixepoch() - 86400", ())
             .await?;
         self.conn
-            .execute("DELETE FROM hotspots WHERE expires <= unixepoch()", ())
+            .execute(
+                "DELETE FROM hotspots WHERE expires <= unixepoch() - CASE WHEN lat IS NULL THEN 0 ELSE ? END",
+                (POSITIVE_GRACE,),
+            )
             .await?;
         Ok(())
     }
@@ -273,7 +316,10 @@ mod tests {
             signal_percent: 65,
         }];
         cache.store(mac, None).await?;
-        assert!(matches!(cache.lookup(&obs).await?.get(&mac), Some(None)));
+        assert!(matches!(
+            cache.lookup(&obs).await?.get(&mac),
+            Some(Hotspot::Unknown)
+        ));
         cache
             .conn
             .execute("UPDATE hotspots SET expires=unixepoch()", ())
@@ -289,7 +335,105 @@ mod tests {
                 }),
             )
             .await?;
-        assert!(matches!(cache.lookup(&obs).await?.get(&mac), Some(Some(_))));
+        assert!(matches!(
+            cache.lookup(&obs).await?.get(&mac),
+            Some(Hotspot::Known { expired: false, .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grace_requires_current_corroboration_and_survives_pruning() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cache.db");
+        let observations = ["00:00:00:00:00:01", "00:00:00:00:00:02"]
+            .into_iter()
+            .map(|mac| {
+                Ok(WifiObservation {
+                    bssid: mac.parse()?,
+                    signal_percent: 90,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let cache = Cache::open(&path).await?;
+        for observation in &observations {
+            let point = checked_point(30.0, 120.0).map_err(anyhow::Error::msg)?;
+            cache
+                .store(
+                    observation.bssid,
+                    Some(AccessPoint {
+                        point,
+                        radius_m: 100.0,
+                    }),
+                )
+                .await?;
+        }
+        cache
+            .conn
+            .execute(
+                "UPDATE hotspots SET expires=unixepoch()+? WHERE mac=?",
+                (DAY, "00:00:00:00:00:01"),
+            )
+            .await?;
+        drop(cache);
+        let (_, due) = crate::locate::resolve(observations.clone(), &path, None, true).await?;
+        assert_eq!(
+            due.iter()
+                .map(|obs| obs.bssid.to_string())
+                .collect::<Vec<_>>(),
+            ["00:00:00:00:00:01"]
+        );
+
+        let cache = Cache::open(&path).await?;
+        cache
+            .conn
+            .execute("UPDATE hotspots SET expires=unixepoch()-1", ())
+            .await?;
+        cache.prune().await?;
+        drop(cache);
+
+        // A running upstream lookup does not prevent an HTTP cache hit.
+        let _in_flight = lock_upstream(&path, true)
+            .await?
+            .context("Missing upstream lock")?;
+        assert!(lock_upstream(&path, false).await?.is_none());
+        let (fix, due) = crate::locate::resolve(observations.clone(), &path, None, true).await?;
+        assert_eq!(fix.access_points, 2);
+        assert_eq!(due.len(), 2);
+        assert!(
+            crate::locate::resolve(
+                observations.iter().copied().take(1).collect(),
+                &path,
+                None,
+                true
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            crate::locate::locate(observations.clone(), &path, None)
+                .await
+                .is_err()
+        );
+
+        let cache = Cache::open(&path).await?;
+        cache
+            .conn
+            .execute(
+                "UPDATE hotspots SET expires=unixepoch()-?",
+                (POSITIVE_GRACE,),
+            )
+            .await?;
+        assert!(cache.lookup(&observations).await?.is_empty());
+        cache.prune().await?;
+        let mut rows = cache
+            .conn
+            .query("SELECT count(*) FROM hotspots", ())
+            .await?;
+        assert_eq!(
+            rows.next().await?.context("Missing count")?.get::<i64>(0)?,
+            0
+        );
         Ok(())
     }
 }

@@ -20,9 +20,9 @@ Set `DRAGEO_ENDPOINT` or pass `--endpoint` for a [Cellocation-compatible Wi-Fi e
 ## Architecture
 
 - **CLI** reads NetworkManager over D-Bus. It reuses scans up to 30 seconds old and refreshes older scans on demand.
-- **Resolver** reads hotspot coordinates from embedded Turso first. It looks up missing coordinates with bounded concurrency, a deadline, and persistent request quotas. Coordinates expire after 30 days and confirmed misses after 7 days.
+- **Resolver** reads hotspot coordinates from embedded Turso first. It looks up missing coordinates with bounded concurrency, a deadline, and persistent request quotas. Coordinates are fresh for 30 days. Confirmed misses expire after 7 days.
 - **Estimator** groups nearby hotspot coordinates and weights them by signal strength and reported accuracy. It returns an estimated position and accuracy radius.
-- **HTTP bridge** accepts caller-supplied observations at `POST /v1/geolocate` and `POST /v2/geolocate` using Ichnaea JSON. systemd starts Drageo per connection and the process exits after the response.
+- **HTTP bridge** accepts caller-supplied observations at `POST /v1/geolocate` and `POST /v2/geolocate` using Ichnaea JSON. It prefers a fix from fresh coordinates and can use coordinates up to 7 days past expiry for hotspots in the current scan. Coordinates contributing to the fix become eligible for refresh 3 days before expiry. The socket-activated process sends the response before refreshing eligible hotspots and exits once the refresh finishes or reaches its deadline.
 
 ## Desktop integration
 
